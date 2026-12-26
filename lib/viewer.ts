@@ -1,24 +1,25 @@
 import { getIdentity } from "../cursor/identity";
 import { jsonError } from "./http";
+import { isSessionId, newSessionId, readCookie, SESSION_COOKIE, SESSION_HEADER } from "./session";
 
 export type Viewer = {
   sub: string;
 };
 
-/** Shared demo owner for public visitors and Local Sandbox Mode, which have no Grok Bot identity header. */
-export const PUBLIC_DEMO_VIEWER = "vibebridge_demo_user";
-
 export async function requireViewer(request: Request): Promise<Viewer | Response> {
   const identity = await getIdentity(request);
   if (identity.verified) return { sub: identity.sub };
 
-  // Public apps never receive x-cursor-identity. Judges must still run the sandbox demo.
   if (
     identity.reason === "missing_header" ||
     identity.reason === "app_id_unset" ||
     identity.reason === "issuer_unreachable"
   ) {
-    return { sub: PUBLIC_DEMO_VIEWER };
+    const fromProxy = request.headers.get(SESSION_HEADER);
+    if (isSessionId(fromProxy)) return { sub: fromProxy };
+    const fromCookie = readCookie(request.headers.get("cookie"), SESSION_COOKIE);
+    if (isSessionId(fromCookie)) return { sub: fromCookie };
+    return { sub: newSessionId() };
   }
 
   return jsonError(401, identity.reason || "unauthorized", "Sign in to continue.");

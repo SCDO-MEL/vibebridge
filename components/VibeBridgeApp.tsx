@@ -327,8 +327,9 @@ export function VibeBridgeApp({
     if (!card) return;
     setBusy("reveal");
     try {
-      const next = await api<VibedCard>(`/api/vibed/cards/${card.id}?reveal=true`, {
-        headers: { "x-cardholder-reveal": "1" },
+      const next = await api<VibedCard>(`/api/vibed/cards/${card.id}/reveal`, {
+        method: "POST",
+        body: "{}",
       });
       setRevealed(next);
     } catch (err) {

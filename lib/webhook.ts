@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 
 export function signVibedPayload(rawBody: string, secret: string): string {
   return createHmac("sha256", secret).update(rawBody, "utf8").digest("hex");
@@ -22,14 +22,11 @@ export function verifyVibedSignature(
   return timingSafeEqual(expectedBuf, providedBuf);
 }
 
-const runtimeStore = globalThis as typeof globalThis & { __vibebridgeWebhookSecret?: string };
-
 export function getWebhookSecret(): string | undefined {
   const configured = process.env.VIBED_WEBHOOK_SECRET?.trim();
   if (configured) return configured;
   if (process.env.VIBED_API_KEY?.trim()) return undefined;
-  if (!runtimeStore.__vibebridgeWebhookSecret) {
-    runtimeStore.__vibebridgeWebhookSecret = randomBytes(32).toString("hex");
-  }
-  return runtimeStore.__vibebridgeWebhookSecret;
+  const appId = process.env.CURSOR_APP_ID?.trim();
+  const material = appId || "vibebridge-local-sandbox";
+  return createHmac("sha256", material).update("webhook-v1").digest("hex");
 }

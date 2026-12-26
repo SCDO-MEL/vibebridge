@@ -1,5 +1,6 @@
 import { connection } from "next/server";
 import { viewerOwnsRemembered } from "@/lib/owned-ids";
+import { listSandboxEvents, withLocalSandbox } from "@/lib/sandbox-cookie";
 import { listWebhooks } from "@/lib/webhook-store";
 import { getRuntimeMode, isLocalSandbox } from "@/lib/runtime";
 import { requireViewer, viewerOwns } from "@/lib/viewer";
@@ -35,6 +36,11 @@ function eventPaymentId(data: Record<string, unknown>): string | null {
   return null;
 }
 
+function redactEvent(event: WebhookEventRecord): WebhookEventRecord {
+  if (!("code" in event.data)) return event;
+  return { ...event, data: { ...event.data, code: "••••••" } };
+}
+
 function eventVisibleTo(event: WebhookEventRecord, viewerSub: string): boolean {
   const clientRef = eventClientRef(event.data);
   if (clientRef) return viewerOwns(clientRef, { sub: viewerSub });
@@ -56,13 +62,16 @@ function eventVisibleTo(event: WebhookEventRecord, viewerSub: string): boolean {
 
 export async function GET(request: Request) {
   await connection();
-  const viewer = await requireViewer(request);
-  if (viewer instanceof Response) return viewer;
-  return Response.json(
-    {
-      mode: getRuntimeMode(),
-      data: listWebhooks().filter((event) => eventVisibleTo(event, viewer.sub)),
-    },
-    { headers: { "Cache-Control": "private, no-store" } },
-  );
+  return withLocalSandbox(request, async () => {
+    const viewer = await requireViewer(request);
+    if (viewer instanceof Response) return viewer;
+    const events = isLocalSandbox() ? listSandboxEvents() : listWebhooks();
+    return Response.json(
+      {
+        mode: getRuntimeMode(),
+        data: events.filter((event) => eventVisibleTo(event, viewer.sub)).map((event) => redactEvent(event)),
+      },
+      { headers: { "Cache-Control": "private, no-store" } },
+    );
+  });
 }

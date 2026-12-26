@@ -1,73 +1,43 @@
 import { newId, nowIso } from "../http";
-import { rememberWebhook } from "../webhook-store";
+import {
+  getSandboxStore,
+  markSandboxDirty,
+  rememberSandboxEvent,
+  type SandboxCardRecord,
+  type SandboxPaymentRecord,
+} from "../sandbox-cookie";
 import { DEFAULT_PRICING, newCardCharge, topupCharge } from "./pricing";
-import type {
-  VibedCard,
-  VibedCode,
-  VibedPayment,
-  VibedTransaction,
-  WebhookEventRecord,
-} from "../types";
+import type { VibedCard, VibedCode, VibedTransaction, WebhookEventRecord } from "../types";
 
-const ACTIVATION_MS = 12_000;
+export const ACTIVATION_MS = 1500;
 const PAYMENT_STEP_MS = 900;
-const SANDBOX_BALANCE_START = 1000;
+const LIST_CAP = 5;
 
-type SandboxCard = VibedCard & {
-  number: string;
-  cvv: string;
-  phone?: string;
-  first_topup_done: boolean;
-  activate_at?: number;
-  created_ms: number;
-};
+type SandboxCard = SandboxCardRecord;
+type SandboxPayment = SandboxPaymentRecord;
 
-type SandboxPayment = VibedPayment & {
-  created_ms: number;
-  paid_ms?: number;
-  phone?: string;
-  email?: string;
-  name?: string;
-};
-
-type Idempotent = { status: number; body: unknown };
-
-type Store = {
-  cards: Map<string, SandboxCard>;
-  payments: Map<string, SandboxPayment>;
-  transactions: Map<string, VibedTransaction[]>;
-  codes: Map<string, VibedCode[]>;
-  idempotency: Map<string, Idempotent>;
-  balance_usd: number;
-};
-
-const globalStore = globalThis as typeof globalThis & { __vibebridgeSandbox?: Store };
-
-function store(): Store {
-  if (!globalStore.__vibebridgeSandbox) {
-    globalStore.__vibebridgeSandbox = {
-      cards: new Map(),
-      payments: new Map(),
-      transactions: new Map(),
-      codes: new Map(),
-      idempotency: new Map(),
-      balance_usd: SANDBOX_BALANCE_START,
-    };
-  }
-  return globalStore.__vibebridgeSandbox;
+function store() {
+  return getSandboxStore();
 }
 
 export function resetSandbox(): void {
-  globalStore.__vibebridgeSandbox = undefined;
-  store();
+  // Request-scoped cookie state replaced the process-local Maps.
 }
 
 export function sandboxClientRefForCard(id: string): string | null {
-  return store().cards.get(id)?.client_ref ?? null;
+  try {
+    return store().cards.get(id)?.client_ref ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export function sandboxClientRefForPayment(id: string): string | null {
-  return store().payments.get(id)?.client_ref ?? null;
+  try {
+    return store().payments.get(id)?.client_ref ?? null;
+  } catch {
+    return null;
+  }
 }
 
 function error(status: number, code: string, message: string): Response {
@@ -84,7 +54,7 @@ function emit(type: string, data: Record<string, unknown>, source: WebhookEventR
     source,
     received_at: nowIso(),
   };
-  rememberWebhook(event);
+  rememberSandboxEvent(event);
   return event;
 }
 
@@ -144,9 +114,11 @@ function publicCard(card: SandboxCard, reveal = false): VibedCard {
 function tickCard(card: SandboxCard) {
   if (card.activation_pending && card.activate_at && Date.now() >= card.activate_at) {
     card.activation_pending = false;
+    card.status = card.frozen ? "frozen" : "active";
     card.last4 = card.number.slice(-4);
     card.expiry = card.expiry || "12/29";
     card.balance_usd = card.balance_usd ?? 0;
+    markSandboxDirty();
   }
 }
 
@@ -155,6 +127,7 @@ function tickPayment(payment: SandboxPayment) {
   const elapsed = Date.now() - payment.paid_ms;
   if (payment.status === "paid" && elapsed >= PAYMENT_STEP_MS) {
     payment.status = "processing";
+    markSandboxDirty();
   }
   if ((payment.status === "processing" || payment.status === "paid") && elapsed >= PAYMENT_STEP_MS * 2) {
     settlePayment(payment);
@@ -183,6 +156,7 @@ function settlePayment(payment: SandboxPayment) {
 
   payment.status = "completed";
   payment.received_usdc = payment.pay_amount;
+  markSandboxDirty();
   emit("payment.completed", {
     payment: {
       id: payment.id,
@@ -227,6 +201,7 @@ function createCardRecord(input: {
   db.cards.set(card.id, card);
   db.transactions.set(card.id, []);
   db.codes.set(card.id, []);
+  markSandboxDirty();
   return card;
 }
 
@@ -250,7 +225,8 @@ function applyTopup(card: SandboxCard, amount: number, chargeBalance: boolean) {
     decline_reason: null,
     date: nowIso(),
   });
-  db.transactions.set(card.id, txs);
+  db.transactions.set(card.id, txs.slice(0, LIST_CAP));
+  markSandboxDirty();
   emit("topup.completed", {
     card_id: card.id,
     client_ref: card.client_ref,
@@ -263,25 +239,15 @@ function validPhone(phone: string | undefined): boolean {
   return Boolean(phone && /^\+[1-9]\d{7,14}$/.test(phone));
 }
 
-async function cacheIdempotency(key: string | undefined, response: Response): Promise<Response> {
-  if (!key) return response;
-  const body = await response.clone().json().catch(() => null);
-  store().idempotency.set(key, { status: response.status, body });
-  return response;
-}
-
 export async function sandboxHandle(
   method: string,
   path: string,
   request: Request,
 ): Promise<Response> {
-  // POST /cards, /payments, and /cards/:id/topup are handled in sandboxDispatch
-  // so request bodies can be parsed asynchronously.
   const db = store();
   const url = new URL(request.url);
   const pathname = path.split("?")[0];
   path = pathname;
-  const idem = request.headers.get("idempotency-key") || undefined;
 
   if (method === "GET" && path === "/pricing") {
     return Response.json({ ...DEFAULT_PRICING, livemode: false });
@@ -328,13 +294,15 @@ export async function sandboxHandle(
     if (method === "POST" && action === "freeze") {
       card.frozen = true;
       card.status = "frozen";
-      return cacheIdempotency(idem, Response.json({ id: card.id, status: "frozen", livemode: false }));
+      markSandboxDirty();
+      return Response.json({ id: card.id, status: "frozen", livemode: false });
     }
 
     if (method === "POST" && action === "unfreeze") {
       card.frozen = false;
       card.status = "active";
-      return cacheIdempotency(idem, Response.json({ id: card.id, status: "active", livemode: false }));
+      markSandboxDirty();
+      return Response.json({ id: card.id, status: "active", livemode: false });
     }
 
     if (method === "POST" && action === "wallet-code") {
@@ -342,10 +310,7 @@ export async function sandboxHandle(
         return error(409, "CARD_NOT_ACTIVE", "The virtual card is still switching on.");
       }
       const wallet_link = `https://vibed.cards/wallet/sandbox/${card.id}?fresh=${Date.now()}`;
-      return cacheIdempotency(
-        idem,
-        Response.json({ id: card.id, status: "link", wallet_link, livemode: false }),
-      );
+      return Response.json({ id: card.id, status: "link", wallet_link, livemode: false });
     }
   }
 
@@ -372,47 +337,18 @@ export async function sandboxHandle(
 export async function sandboxDispatch(method: string, path: string, request: Request): Promise<Response> {
   path = path.split("?")[0];
   if (method === "POST" && path === "/cards") {
-    const idem = request.headers.get("idempotency-key") || undefined;
-    if (idem && store().idempotency.has(idem)) {
-      const cached = store().idempotency.get(idem)!;
-      return Response.json(cached.body, { status: cached.status });
-    }
-    const response = await issueCard(request);
-    return cacheIdempotency(idem, response);
+    return issueCard(request);
   }
 
   const topupMatch = path.match(/^\/cards\/([^/]+)\/topup$/);
   if (method === "POST" && topupMatch) {
-    const idem = request.headers.get("idempotency-key") || undefined;
-    if (idem && store().idempotency.has(idem)) {
-      const cached = store().idempotency.get(idem)!;
-      return Response.json(cached.body, { status: cached.status });
-    }
     const card = store().cards.get(topupMatch[1]);
     if (!card) return error(404, "CARD_NOT_FOUND", "No such card on your account.");
-    const response = await topupCard(card, request);
-    return cacheIdempotency(idem, response);
+    return topupCard(card, request);
   }
 
   if (method === "POST" && path === "/payments") {
-    const idem = request.headers.get("idempotency-key") || undefined;
-    if (idem && store().idempotency.has(idem)) {
-      const cached = store().idempotency.get(idem)!;
-      return Response.json(cached.body, { status: cached.status });
-    }
-    const response = await createPayment(request);
-    return cacheIdempotency(idem, response);
-  }
-
-  const freezeMatch = path.match(/^\/cards\/([^/]+)\/(freeze|unfreeze|wallet-code)$/);
-  if (method === "POST" && freezeMatch) {
-    const idem = request.headers.get("idempotency-key") || undefined;
-    if (idem && store().idempotency.has(idem)) {
-      const cached = store().idempotency.get(idem)!;
-      return Response.json(cached.body, { status: cached.status });
-    }
-    const response = await sandboxHandle(method, path, request);
-    return cacheIdempotency(idem, response);
+    return createPayment(request);
   }
 
   return sandboxHandle(method, path, request);
@@ -444,6 +380,7 @@ async function issueCard(request: Request): Promise<Response> {
     phone: typeof body.phone === "string" ? body.phone : undefined,
   });
   store().balance_usd = Number((store().balance_usd - price).toFixed(2));
+  markSandboxDirty();
   emit("card.issued", { card_id: card.id, client_ref: card.client_ref, status: "active" });
   return Response.json(
     {
@@ -538,6 +475,7 @@ async function createPayment(request: Request): Promise<Response> {
     livemode: false,
   };
   store().payments.set(id, payment);
+  markSandboxDirty();
   emit("payment.created", {
     payment: {
       id,
@@ -559,6 +497,7 @@ export function sandboxPay(paymentId: string): Response {
   payment.status = "paid";
   payment.paid_ms = Date.now();
   payment.received_usdc = payment.pay_amount;
+  markSandboxDirty();
   emit("payment.paid", {
     payment: { id: payment.id, status: "paid", card_id: payment.card_id, client_ref: payment.client_ref },
   });
@@ -569,7 +508,9 @@ export function sandboxActivate(cardId: string): Response {
   const card = store().cards.get(cardId);
   if (!card) return error(404, "CARD_NOT_FOUND", "No such card on your account.");
   card.activate_at = Date.now();
+  card.activation_pending = true;
   tickCard(card);
+  markSandboxDirty();
   return Response.json(publicCard(card));
 }
 
@@ -600,7 +541,8 @@ export function sandboxSimulateTransaction(
   };
   const txs = store().transactions.get(card.id) || [];
   txs.unshift(tx);
-  store().transactions.set(card.id, txs);
+  store().transactions.set(card.id, txs.slice(0, LIST_CAP));
+  markSandboxDirty();
   emit("card.transaction", {
     card_id: card.id,
     client_ref: card.client_ref,
@@ -612,7 +554,7 @@ export function sandboxSimulateTransaction(
     const code: VibedCode = { code: randomDigits(6), kind: "payment_3ds", received_at: nowIso() };
     const codes = store().codes.get(card.id) || [];
     codes.unshift(code);
-    store().codes.set(card.id, codes);
+    store().codes.set(card.id, codes.slice(0, LIST_CAP));
     emit("card.otp", { card_id: card.id, client_ref: card.client_ref, code: code.code, kind: code.kind });
   }
   return Response.json({ transaction: tx, card: publicCard(card), livemode: false });
@@ -624,7 +566,8 @@ export function sandboxIssueOtp(cardId: string): Response {
   const code: VibedCode = { code: randomDigits(6), kind: "payment_3ds", received_at: nowIso() };
   const codes = store().codes.get(card.id) || [];
   codes.unshift(code);
-  store().codes.set(card.id, codes);
+  store().codes.set(card.id, codes.slice(0, LIST_CAP));
+  markSandboxDirty();
   emit("card.otp", { card_id: card.id, client_ref: card.client_ref, code: code.code, kind: code.kind });
   return Response.json({ codes: [code], livemode: false });
 }
