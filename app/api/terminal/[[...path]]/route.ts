@@ -96,6 +96,7 @@ function demoResponse(path: string, request: Request, body?: Record<string, unkn
     return Response.json({
       signature: `Sandbox${Date.now()}Signature111111111111111111111111`,
       recorded: true,
+      simulated: Boolean(body?.simulate),
       demo: true,
     });
   }
@@ -116,12 +117,43 @@ export async function GET(request: Request, ctx: RouteContext<"/api/terminal/[[.
 export async function POST(request: Request, ctx: RouteContext<"/api/terminal/[[...path]]">) {
   const params = await ctx.params;
   const path = `/${(params.path || []).join("/")}`;
-  const key = getTerminalKey();
-  if (key) {
-    const cloned = request.clone();
-    const live = await proxyTerminal(cloned, path);
+  const body = await readJson<Record<string, unknown>>(request);
+
+  if (path === "/submit" && body?.simulate) {
+    const quoteBody = {
+      wallet: body.wallet,
+      mint: body.mint,
+      side: body.side || "buy",
+      usd: body.usd,
+      amount: body.amount,
+    };
+    const quoteRequest = new Request(request.url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(quoteBody),
+    });
+    const liveQuote = await proxyTerminal(quoteRequest, "/quote");
+    const quotePayload =
+      liveQuote && liveQuote.ok
+        ? ((await liveQuote.json().catch(() => null)) as Record<string, unknown> | null)
+        : null;
+    return Response.json({
+      signature: `Sandbox${Date.now()}Signature111111111111111111111111`,
+      recorded: true,
+      simulated: true,
+      quote: quotePayload?.quote ?? null,
+      live_quote: Boolean(quotePayload?.quote),
+    });
+  }
+
+  if (getTerminalKey()) {
+    const liveRequest = new Request(request.url, {
+      method: "POST",
+      headers: request.headers,
+      body: body === null ? undefined : JSON.stringify(body ?? {}),
+    });
+    const live = await proxyTerminal(liveRequest, path);
     if (live && (live.ok || live.status < 500)) return live;
   }
-  const body = await readJson<Record<string, unknown>>(request);
   return demoResponse(path, request, body);
 }

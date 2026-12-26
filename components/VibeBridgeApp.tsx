@@ -9,6 +9,7 @@ import {
   connectEvm,
   connectSolana,
   sendEvmTransaction,
+  signSolanaTransaction,
   switchEvmChain,
 } from "@/lib/client/wallets";
 import { CHAINS, CHAIN_LIST, tokenAddress, tokenDecimals, toBaseUnits } from "@/lib/chains";
@@ -63,6 +64,7 @@ export function VibeBridgeApp({
   const [fromChain, setFromChain] = useState<BridgeChainId>("base");
   const [fromToken, setFromToken] = useState<BridgeToken>("USDC");
   const [amount, setAmount] = useState(100);
+  const [amountInput, setAmountInput] = useState("100");
   const [quote, setQuote] = useState<BridgeQuoteResponse | null>(null);
   const [bridgeTx, setBridgeTx] = useState<string | null>(null);
 
@@ -397,7 +399,9 @@ export function VibeBridgeApp({
   async function submitTrade() {
     if (!selectedToken) return;
     setBusy("trade");
+    setError(null);
     try {
+      const simulate = sandboxDemo || !solAddress || solWallet === "Sandbox";
       const wallet = solAddress || QUOTE_WALLET;
       const body = {
         wallet,
@@ -409,22 +413,74 @@ export function VibeBridgeApp({
             ? Math.round((tradeUsd / selectedToken.price) * 10 ** selectedToken.decimals).toString()
             : undefined,
       };
+      const quoted = await api<{ quote: { amountOut: string; feeOut: string; route: string[] } }>("/api/terminal/quote", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      const out = Number(quoted.quote.amountOut) / (tradeSide === "buy" ? 10 ** selectedToken.decimals : 1_000_000);
+      setTradeQuote(
+        `${tradeSide === "buy" ? out.toFixed(4) + " " + selectedToken.symbol : usd(out)} via ${quoted.quote.route.join(" → ")}`,
+      );
+
+      if (simulate) {
+        const submitted = await api<{ signature: string }>("/api/terminal/submit", {
+          method: "POST",
+          body: JSON.stringify({ ...body, simulate: true }),
+        });
+        setLastSig(submitted.signature);
+        setTakeProfitUsd(Math.max(tradeUsd, 10));
+        setStep(4);
+        return;
+      }
+
       const built = await api<{ transaction: string; fingerprint: string }>("/api/terminal/build", {
         method: "POST",
         body: JSON.stringify(body),
       });
+      const signed = await signSolanaTransaction(built.transaction);
       const submitted = await api<{ signature: string }>("/api/terminal/submit", {
         method: "POST",
         body: JSON.stringify({
           wallet,
           mint: selectedToken.mint,
-          signed_transaction: built.transaction,
+          signed_transaction: signed,
           fingerprint: built.fingerprint,
         }),
       });
       setLastSig(submitted.signature);
       if (tradeSide === "sell") setTakeProfitUsd(tradeUsd);
       setStep(4);
+    } catch (err) {
+      showError(err);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function takeProfitTopUp() {
+    if (!card) return;
+    setBusy("pay");
+    setError(null);
+    try {
+      const topupAmount = Math.max(card.last4 ? 9 : 10, Math.min(takeProfitUsd, 50));
+      const created = await api<VibedPayment>("/api/vibed/payments", {
+        method: "POST",
+        body: JSON.stringify({
+          type: "topup",
+          card_id: card.id,
+          amount_usd: topupAmount,
+          client_ref: CLIENT_REF,
+        }),
+      });
+      setPayment(created);
+      setStep(2);
+      if (mode?.mode === "local_sandbox" || sandboxDemo) {
+        const paid = await api<VibedPayment>("/api/vibed/sandbox/pay", {
+          method: "POST",
+          body: JSON.stringify({ payment_id: created.id }),
+        });
+        setPayment(paid);
+      }
     } catch (err) {
       showError(err);
     } finally {
@@ -453,6 +509,7 @@ export function VibeBridgeApp({
       setFromChain("base");
       setFromToken("USDC");
       setAmount(100);
+      setAmountInput("100");
       setQuote(next);
       setStep(1);
       await new Promise((resolve) => setTimeout(resolve, 700));
@@ -612,10 +669,15 @@ export function VibeBridgeApp({
                 Amount
                 <input
                   className="mt-1 w-full rounded-xl border border-white/10 bg-[#0c1018] px-3 py-2"
-                  type="number"
-                  min={1}
-                  value={amount}
-                  onChange={(e) => setAmount(Number(e.target.value))}
+                  type="text"
+                  inputMode="decimal"
+                  value={amountInput}
+                  onChange={(e) => {
+                    const next = e.target.value.replace(/[^\d.]/g, "").replace(/^0+(?=\d)/, "");
+                    setAmountInput(next);
+                    const parsed = Number(next);
+                    setAmount(Number.isFinite(parsed) ? parsed : 0);
+                  }}
                 />
               </label>
               <div className="flex items-end">
@@ -921,7 +983,9 @@ export function VibeBridgeApp({
                     <div className="mt-2 flex gap-2">
                       <button className="chip px-3 py-2 text-sm" onClick={quoteTrade}>Quote</button>
                       <button className="rounded-xl bg-[var(--green)] px-3 py-2 text-sm font-semibold text-black" onClick={submitTrade}>
-                        {sandboxDemo || mode?.terminal === "demo" ? "Simulate trade" : "Sign and submit"}
+                        {sandboxDemo || !solAddress || solWallet === "Sandbox" || mode?.terminal === "demo"
+                          ? "Simulate trade"
+                          : "Sign and submit"}
                       </button>
                     </div>
                     {tradeQuote && <p className="mt-2 text-xs text-[var(--muted)]">{tradeQuote}</p>}
@@ -933,7 +997,7 @@ export function VibeBridgeApp({
                     {takeProfitUsd > 0 && card && (
                       <button
                         className="mt-3 w-full rounded-xl bg-white px-3 py-2 text-sm font-medium text-black"
-                        onClick={() => createCheckout("topup", Math.max(card.last4 ? 9 : 10, Math.min(takeProfitUsd, 50)))}
+                        onClick={() => takeProfitTopUp()}
                       >
                         Take Profit → Top Up Virtual Card
                       </button>

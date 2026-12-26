@@ -105,7 +105,7 @@ The card is always a **virtual card** in UI copy, labels, and documentation.
 
 - `VIBED_API_KEY` and `VIBED_WEBHOOK_SECRET` are read only from server `process.env`
 - The terminal key is publishable and is the only Vibed credential used in the browser
-- Card, payment, reveal, top-up, freeze, 3-D Secure, and webhook-inspector routes require the signed-in viewer and only return that viewer's virtual cards
+- Card, payment, reveal, top-up, freeze, 3-D Secure, and webhook-inspector routes stay on the server. Local Sandbox Mode works for public judges without a sign-in header; signed-in viewers still only see their own virtual cards
 - `?reveal=true` requires an explicit cardholder action
 - Wallet links are generated fresh and never stored
 - Webhooks are accepted only after `crypto.timingSafeEqual` HMAC verification with `VIBED_WEBHOOK_SECRET`

@@ -7,6 +7,7 @@ type SolanaProvider = {
   connect: () => Promise<{ publicKey: { toString: () => string } }>;
   publicKey?: { toString: () => string };
   signTransaction?: (tx: unknown) => Promise<{ serialize: () => Uint8Array }>;
+  signAllTransactions?: (txs: unknown[]) => Promise<Array<{ serialize: () => Uint8Array }>>;
   isPhantom?: boolean;
 };
 
@@ -48,6 +49,27 @@ export async function connectSolana(): Promise<{ address: string; wallet: string
   const address = result.publicKey?.toString() || detected.provider.publicKey?.toString();
   if (!address) throw new Error("Solana wallet connection was cancelled.");
   return { address, wallet: detected.name };
+}
+
+export async function signSolanaTransaction(base64Tx: string): Promise<string> {
+  const detected = detectSolanaProvider();
+  if (!detected?.provider.signTransaction) {
+    throw new Error("Connect Phantom, Solflare, or Backpack to sign this trade.");
+  }
+  const { Transaction, VersionedTransaction } = await import("@solana/web3.js");
+  const bytes = Uint8Array.from(atob(base64Tx), (char) => char.charCodeAt(0));
+  let signed: { serialize: () => Uint8Array };
+  try {
+    signed = await detected.provider.signTransaction(VersionedTransaction.deserialize(bytes));
+  } catch {
+    signed = await detected.provider.signTransaction(Transaction.from(bytes));
+  }
+  const serialized = signed.serialize();
+  let binary = "";
+  serialized.forEach((byte) => {
+    binary += String.fromCharCode(byte);
+  });
+  return btoa(binary);
 }
 
 export async function switchEvmChain(chainId: number): Promise<void> {
