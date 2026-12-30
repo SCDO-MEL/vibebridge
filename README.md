@@ -1,10 +1,14 @@
 # VibeBridge
 
-Live app: [https://pale-kestrel-6b39.apps.grok.bot](https://pale-kestrel-6b39.apps.grok.bot)
-
-Hosted Vibed terminal: [https://vibed.cards/t/vibebridge](https://vibed.cards/t/vibebridge)
-
 VibeBridge is a Next.js app for the **Vibed Hackathon on Solana — “Bring users to Solana”** track. It brings EVM users and liquidity onto Solana, then lands that value in a Vibed **virtual card** and a live white-label trading terminal.
+
+## Live Demo & Links
+
+- **Live App:** [https://pale-kestrel-6b39.apps.grok.bot](https://pale-kestrel-6b39.apps.grok.bot)
+- **Hosted Vibed White-Label Terminal:** [https://vibed.cards/t/vibebridge](https://vibed.cards/t/vibebridge)
+- **Live Demo Video (1m40s, 1280×720, zero mockups):** <a href="https://github.com/SCDO-MEL/vibebridge/releases/tag/v1.0.0"><strong>▶ Watch the live demo (GitHub Release v1.0.0)</strong></a> · <a href="https://github.com/SCDO-MEL/vibebridge/releases/download/v1.0.0/vibebridge-demo.mp4">Direct MP4 download</a>
+
+  Direct video URL: https://github.com/SCDO-MEL/vibebridge/releases/download/v1.0.0/vibebridge-demo.mp4
 
 ## Problem
 
